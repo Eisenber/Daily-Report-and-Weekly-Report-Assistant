@@ -1,0 +1,1308 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="color-scheme" content="light" />
+  <title>日报/周报生成器</title>
+
+  <!--
+    jsPDF（CDN 引入）：用于把渲染好的报告画布组装成 PDF 并下载。
+    说明：不使用 html2canvas —— 它在 file:// 协议下会创建 iframe 克隆整份文档，
+    触发「file: URLs are treated as unique security origins」报错，导致导出失败。
+    这里改为用 SVG <foreignObject> 自绘渲染（不创建 iframe），兼容双击打开的 file:// 页面。
+    首选 cdnjs；若加载失败，onerror 回退到 jsDelivr。
+  -->
+  <script
+    src="https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js"
+    onerror="this.onerror=null;(function(d){var s=d.createElement('script');s.src='https://cdn.jsdelivr.net/npm/jspdf@2.5.1/dist/jspdf.umd.min.js';d.head.appendChild(s);})(document);">
+  </script>
+
+  <style>
+    /* =====================================================================
+       设计变量（Design Tokens）
+       整体视觉：干净、专业的中文办公工具风格。
+       - 正文 UI 用现代无衬线（PingFang / 微软雅黑）
+       - 报告文档本身用宋体/衬线，模拟一份正式的纸质报告
+       - 强调色使用「朱砂红」印章色，呼应中文办公文档的盖章意象
+       ===================================================================== */
+    :root {
+      --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC",
+                   "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans SC", sans-serif;
+      --font-serif: "Noto Serif SC", "Songti SC", "STSong", "SimSun", "Times New Roman", serif;
+
+      --ink: #1e2632;          /* 主文字（墨色偏蓝） */
+      --ink-soft: #5a6673;     /* 次要文字 */
+      --ink-faint: #8b95a1;    /* 提示/占位文字 */
+      --canvas: #eef1f5;       /* 页面底色（冷灰，非米色） */
+      --paper: #ffffff;        /* 卡片 / 纸张白 */
+      --line: #e3e7ed;         /* 细分隔线 */
+      --line-strong: #d3d9e1;  /* 输入框边框 */
+      --accent: #be3a2c;       /* 朱砂红（强调） */
+      --accent-deep: #9c2f22;  /* 朱砂红（按下/悬停） */
+      --accent-tint: #fbefed;  /* 朱砂红浅底 */
+      --shadow: 0 1px 2px rgba(23,32,43,.05), 0 8px 24px rgba(23,32,43,.06);
+      --radius: 10px;
+    }
+
+    * { box-sizing: border-box; }
+
+    html, body { margin: 0; padding: 0; }
+
+    body {
+      font-family: var(--font-sans);
+      color: var(--ink);
+      background: var(--canvas);
+      line-height: 1.6;
+      -webkit-font-smoothing: antialiased;
+      text-rendering: optimizeLegibility;
+    }
+
+    /* ---------------------------------------------------------------------
+       顶部标题栏
+       --------------------------------------------------------------------- */
+    .app-header {
+      background: var(--paper);
+      border-bottom: 1px solid var(--line);
+    }
+    .header-inner {
+      max-width: 1080px;
+      margin: 0 auto;
+      padding: 22px 20px;
+      display: flex;
+      align-items: center;
+      gap: 16px;
+    }
+    /* 标题旁的迷你印章，与报告页内的印章形成呼应（身份贯穿） */
+    .masthead-seal {
+      width: 42px; height: 42px;
+      flex: 0 0 auto;
+      border: 2.5px solid var(--accent);
+      color: var(--accent);
+      border-radius: 4px;
+      display: flex; align-items: center; justify-content: center;
+      font-family: var(--font-serif);
+      font-weight: 700; font-size: 19px; line-height: 1;
+      transform: rotate(-8deg);
+      user-select: none;
+    }
+    .app-title {
+      font-family: var(--font-serif);
+      font-size: 24px;
+      font-weight: 700;
+      margin: 0;
+      letter-spacing: .01em;
+      line-height: 1.2;
+    }
+    .app-title .slash { color: var(--accent); font-weight: 400; margin: 0 2px; }
+    .app-tagline { margin: 4px 0 0; color: var(--ink-soft); font-size: 14px; }
+
+    /* ---------------------------------------------------------------------
+       主布局：上下两块面板
+       --------------------------------------------------------------------- */
+    .app-main {
+      max-width: 1080px;
+      margin: 0 auto;
+      padding: 26px 20px 64px;
+      display: grid;
+      gap: 22px;
+    }
+    .panel {
+      background: var(--paper);
+      border: 1px solid var(--line);
+      border-radius: var(--radius);
+      box-shadow: var(--shadow);
+      padding: 26px;
+    }
+    .panel-head { margin-bottom: 18px; }
+    .eyebrow {
+      display: inline-block;
+      font-size: 12px;
+      font-weight: 700;
+      letter-spacing: .08em;
+      color: var(--accent);
+      padding-left: 10px;
+      border-left: 3px solid var(--accent);
+      text-transform: uppercase;
+    }
+    .panel-head h2 { font-size: 20px; margin: 6px 0 2px; font-weight: 700; }
+    .panel-head p { margin: 0; color: var(--ink-soft); font-size: 14px; }
+
+    /* ---------------------------------------------------------------------
+       报告类型 + API 密钥配置行
+       --------------------------------------------------------------------- */
+    .config-row {
+      display: grid;
+      grid-template-columns: auto auto 1fr;
+      gap: 22px;
+      align-items: end;
+      padding: 18px;
+      background: var(--canvas);
+      border: 1px solid var(--line);
+      border-radius: 8px;
+      margin-bottom: 18px;
+    }
+    fieldset.type-field { border: none; margin: 0; padding: 0; }
+    fieldset.type-field legend {
+      font-size: 13px; color: var(--ink-soft);
+      padding: 0; margin-bottom: 8px;
+    }
+    /* 分段式单选按钮：隐藏原生圆点，用胶囊样式呈现 */
+    .segmented {
+      display: inline-flex;
+      border: 1px solid var(--line-strong);
+      border-radius: 8px;
+      overflow: hidden;
+      background: var(--paper);
+    }
+    .segmented label { display: flex; cursor: pointer; }
+    .segmented input { position: absolute; opacity: 0; pointer-events: none; }
+    .segmented span {
+      padding: 9px 20px;
+      font-size: 14px;
+      color: var(--ink-soft);
+      transition: background .15s, color .15s;
+      user-select: none;
+    }
+    .segmented label + label span { border-left: 1px solid var(--line); }
+    .segmented input:checked + span { background: var(--accent); color: #fff; }
+    .segmented input:focus-visible + span { box-shadow: inset 0 0 0 2px #fff, 0 0 0 3px rgba(190,58,44,.35); }
+
+    .api-field label { display: block; font-size: 13px; color: var(--ink-soft); margin-bottom: 7px; }
+    /* 「记住密钥」勾选项：与复选框同行、可点击 */
+    .api-field .remember {
+      display: flex;
+      align-items: center;
+      gap: 7px;
+      margin: 8px 0 0;
+      cursor: pointer;
+      user-select: none;
+    }
+    .api-field .remember input { width: auto; margin: 0; accent-color: var(--accent); }
+    .api-field .remember span { color: var(--ink-soft); }
+    .api-field .hint { margin: 7px 0 0; font-size: 12px; color: var(--ink-faint); }
+
+    /* 高级设置（接口地址 / 模型名称） */
+    .advanced { margin-bottom: 18px; }
+    .advanced summary {
+      cursor: pointer;
+      font-size: 13px;
+      color: var(--ink-soft);
+      user-select: none;
+      padding: 4px 0;
+    }
+    .advanced summary:hover { color: var(--accent); }
+    .advanced .advanced-grid {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 14px;
+      margin-top: 12px;
+    }
+
+    /* ---------------------------------------------------------------------
+       输入框通用样式
+       --------------------------------------------------------------------- */
+    input[type="text"], input[type="password"] {
+      width: 100%;
+      padding: 10px 12px;
+      border: 1px solid var(--line-strong);
+      border-radius: 8px;
+      font-size: 14px;
+      font-family: var(--font-sans);
+      color: var(--ink);
+      background: var(--paper);
+      transition: border-color .15s, box-shadow .15s;
+    }
+    input::placeholder { color: var(--ink-faint); }
+    input:focus {
+      outline: none;
+      border-color: var(--accent);
+      box-shadow: 0 0 0 3px rgba(190,58,44,.12);
+    }
+
+    /* ---------------------------------------------------------------------
+       工作事项列表
+       --------------------------------------------------------------------- */
+    .items-head, .item {
+      display: grid;
+      grid-template-columns: 1.6fr 1fr 0.7fr 1.3fr 44px;
+      gap: 10px;
+      align-items: center;
+    }
+    .items-head {
+      padding: 6px 2px 10px;
+      font-size: 12px;
+      color: var(--ink-faint);
+      letter-spacing: .02em;
+    }
+    .item { margin-bottom: 10px; }
+
+    /* 删除按钮 */
+    .btn-del {
+      width: 100%; height: 40px;
+      border: 1px solid var(--line-strong);
+      background: var(--paper);
+      color: var(--ink-soft);
+      border-radius: 8px;
+      cursor: pointer;
+      font-size: 13px;
+      font-family: var(--font-sans);
+      transition: color .15s, border-color .15s, background .15s;
+    }
+    .btn-del:hover { color: var(--accent); border-color: var(--accent); background: var(--accent-tint); }
+    .btn-del:focus-visible { outline: 3px solid rgba(190,58,44,.3); outline-offset: 2px; }
+
+    /* 列表为空时的提示 */
+    #itemsList:empty::before {
+      content: "还没有事项，点击下方「添加事项」开始。";
+      display: block;
+      padding: 18px;
+      text-align: center;
+      color: var(--ink-faint);
+      font-size: 13px;
+      border: 1px dashed var(--line-strong);
+      border-radius: 8px;
+    }
+
+    /* ---------------------------------------------------------------------
+       按钮
+       --------------------------------------------------------------------- */
+    .btn {
+      border: none;
+      border-radius: 8px;
+      font-size: 15px;
+      font-weight: 600;
+      padding: 12px 24px;
+      cursor: pointer;
+      font-family: var(--font-sans);
+      transition: background .15s, color .15s, opacity .15s;
+    }
+    .btn:focus-visible { outline: 3px solid rgba(190,58,44,.35); outline-offset: 2px; }
+    .btn[disabled] { opacity: .55; cursor: not-allowed; }
+
+    .btn-primary { background: var(--accent); color: #fff; width: 100%; }
+    .btn-primary:hover:not([disabled]) { background: var(--accent-deep); }
+
+    .btn-secondary { background: var(--ink); color: #fff; }
+    .btn-secondary:hover:not([disabled]) { background: #141a23; }
+
+    .btn-ghost {
+      width: 100%;
+      background: transparent;
+      color: var(--accent);
+      border: 1px dashed var(--accent);
+      margin-bottom: 14px;
+    }
+    .btn-ghost:hover { background: var(--accent-tint); }
+
+    /* ---------------------------------------------------------------------
+       错误提示框
+       --------------------------------------------------------------------- */
+    .error-box {
+      margin-top: 14px;
+      padding: 12px 14px;
+      background: var(--accent-tint);
+      border: 1px solid var(--accent);
+      border-radius: 8px;
+      color: var(--accent-deep);
+      font-size: 14px;
+      /* 注意：不在此处设置 display，交由 hidden 属性控制显隐 */
+    }
+
+    /* ---------------------------------------------------------------------
+       预览区：纸张
+       --------------------------------------------------------------------- */
+    .paper-wrap {
+      background: var(--canvas);
+      border: 1px solid var(--line);
+      border-radius: 8px;
+      padding: 22px;
+      margin: 4px 0 16px;
+    }
+    .paper {
+      background: var(--paper);
+      border: 1px solid #ecedef;
+      box-shadow: 0 1px 3px rgba(23,32,43,.08);
+      padding: 44px 48px;
+      min-height: 460px;
+      max-width: 840px;
+      margin: 0 auto;
+    }
+
+    /* 可编辑报告内容：正文使用衬线字体，模拟正式文档 */
+    .report-content {
+      font-family: var(--font-serif);
+      color: var(--ink);
+      line-height: 1.9;
+      font-size: 15.5px;
+      outline: none;
+      cursor: text;
+    }
+    /* 内容为空时显示占位提示 */
+    .report-content:empty::before {
+      content: attr(data-placeholder);
+      color: var(--ink-faint);
+      font-family: var(--font-sans);
+      font-size: 14px;
+    }
+    .report-content p { margin: 0 0 12px; }
+    .report-content h2, .report-content h3, .report-content h4 {
+      font-weight: 700; line-height: 1.45; color: var(--ink);
+    }
+    .report-content h2 { font-size: 21px; margin: 22px 0 10px; }
+    .report-content h3 { font-size: 18px; margin: 18px 0 8px; }
+    .report-content h4 { font-size: 16px; margin: 16px 0 8px; }
+    .report-content ul, .report-content ol { margin: 0 0 14px; padding-left: 26px; }
+    .report-content li { margin: 5px 0; }
+    .report-content strong { font-weight: 700; }
+    .report-content code {
+      font-family: ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace;
+      background: var(--canvas);
+      padding: 1px 5px;
+      border-radius: 4px;
+      font-size: .9em;
+    }
+    .report-content hr { border: none; border-top: 1px solid var(--line); margin: 18px 0; }
+
+    /* 报告文档头部：标题 + 日期 + 印章 */
+    .doc-head {
+      display: flex;
+      justify-content: space-between;
+      align-items: flex-start;
+      gap: 16px;
+      margin-bottom: 16px;
+    }
+    .doc-title { font-size: 28px; font-weight: 700; margin: 0 0 6px; letter-spacing: .02em; }
+    .doc-date { font-size: 13px; color: var(--ink-soft); }
+    .doc-rule {
+      border: none;
+      height: 2px;
+      background: linear-gradient(to right, var(--accent) 0 64px, var(--line) 64px 100%);
+      margin: 0 0 22px;
+    }
+    /* 印章：两字竖排，朱砂红边框 */
+    .doc-seal {
+      width: 50px; height: 58px;
+      flex: 0 0 auto;
+      border: 3px solid var(--accent);
+      color: var(--accent);
+      border-radius: 4px;
+      display: flex; flex-direction: column;
+      align-items: center; justify-content: center;
+      gap: 3px;
+      font-family: var(--font-serif);
+      font-weight: 700; font-size: 16px; line-height: 1;
+      transform: rotate(-8deg);
+      user-select: none;
+    }
+
+    /* 导出用纸张（离屏容器里的克隆节点，与预览样式一致，保证所见即所导出） */
+    .pdf-holder { position: fixed; left: -9999px; top: 0; width: 794px; }
+
+    /* ---------------------------------------------------------------------
+       响应式
+       --------------------------------------------------------------------- */
+    @media (max-width: 720px) {
+      .panel { padding: 20px 16px; }
+      .config-row { grid-template-columns: 1fr; gap: 16px; }
+      .advanced .advanced-grid { grid-template-columns: 1fr; }
+      .paper { padding: 28px 22px; min-height: 360px; }
+      .items-head { display: none; }
+      .item {
+        grid-template-columns: 1fr 1fr;
+        gap: 8px;
+      }
+      /* 移动端：事项名称、备注各占整行，完成情况与耗时并排 */
+      .item .f-name { grid-column: 1 / -1; }
+      .item .f-note { grid-column: 1 / -1; }
+      .btn-del { grid-column: 1 / -1; height: 36px; }
+      .app-title { font-size: 21px; }
+    }
+
+    /* ---------------------------------------------------------------------
+       打印回退：当无法用 jsPDF 直接下载时，走浏览器「打印 → 另存为 PDF」兜底。
+       仅在 body 带 .printing 类时生效，避免影响日常手动打印。
+       --------------------------------------------------------------------- */
+    @media print {
+      body.printing { background: #fff; }
+      body.printing .app-header,
+      body.printing .panel-input,
+      body.printing .panel-preview .panel-head,
+      body.printing .panel-preview #exportBtn { display: none !important; }
+      body.printing .app-main { max-width: none; padding: 0; display: block; }
+      body.printing .panel-preview { border: none; box-shadow: none; padding: 0; }
+      body.printing .paper-wrap { background: #fff; border: none; padding: 0; margin: 0; }
+      body.printing .paper {
+        border: none; box-shadow: none; max-width: none; margin: 0;
+        padding: 0; min-height: 0;
+      }
+      body.printing .report-content { color: #000; }
+    }
+
+    /* 尊重系统「减少动态效果」偏好 */
+    @media (prefers-reduced-motion: reduce) {
+      * { transition: none !important; }
+    }
+  </style>
+</head>
+<body>
+
+  <!-- ===================== 顶部标题栏 ===================== -->
+  <header class="app-header">
+    <div class="header-inner">
+      <span class="masthead-seal" aria-hidden="true">报</span>
+      <div>
+        <h1 class="app-title">日报<span class="slash">/</span>周报生成器</h1>
+        <p class="app-tagline">录入工作事项，一键整理成报告并导出 PDF。</p>
+      </div>
+    </div>
+  </header>
+
+  <main class="app-main">
+
+    <!-- ===================== 上半部分：输入区 ===================== -->
+    <section class="panel panel-input" aria-labelledby="inputTitle">
+      <div class="panel-head">
+        <span class="eyebrow">01 · 录入</span>
+        <h2 id="inputTitle">工作事项</h2>
+        <p>填写今天或本周完成的工作，支持添加多条。</p>
+      </div>
+
+      <!-- 报告类型 + 详细程度 + API 密钥 -->
+      <div class="config-row">
+        <fieldset class="type-field">
+          <legend>报告类型</legend>
+          <div class="segmented">
+            <label>
+              <input type="radio" name="reportType" value="日报" checked />
+              <span>日报</span>
+            </label>
+            <label>
+              <input type="radio" name="reportType" value="周报" />
+              <span>周报</span>
+            </label>
+          </div>
+        </fieldset>
+
+        <fieldset class="type-field">
+          <legend>详细程度</legend>
+          <div class="segmented">
+            <label>
+              <input type="radio" name="detailLevel" value="丰富" checked />
+              <span>丰富</span>
+            </label>
+            <label>
+              <input type="radio" name="detailLevel" value="简洁" />
+              <span>简洁</span>
+            </label>
+          </div>
+        </fieldset>
+
+        <div class="api-field">
+          <label for="apiKey">API 密钥</label>
+          <input type="password" id="apiKey" placeholder="sk-..." autocomplete="off" spellcheck="false" />
+          <label class="remember">
+            <input type="checkbox" id="rememberKey" />
+            <span>记住密钥（保存到本机浏览器）</span>
+          </label>
+          <p class="hint">勾选后密钥保存在本机浏览器 localStorage 中，刷新页面无需重新输入；仅本机可见，不上传服务器。</p>
+        </div>
+      </div>
+
+      <!-- 高级设置：接口地址与模型名称（可折叠，一般无需修改） -->
+      <details class="advanced">
+        <summary>高级设置：接口地址 / 模型名称</summary>
+        <div class="advanced-grid">
+          <div class="api-field">
+            <label for="apiEndpoint">接口地址</label>
+            <input type="text" id="apiEndpoint" value="https://api.deepseek.com/chat/completions" spellcheck="false" />
+          </div>
+          <div class="api-field">
+            <label for="modelName">模型名称</label>
+            <input type="text" id="modelName" value="deepseek-v4-flash" spellcheck="false" />
+          </div>
+        </div>
+        <p class="hint">默认已指向 DeepSeek 官方接口；若使用其他兼容服务（如代理/第三方托管），可在此修改地址与模型名。</p>
+      </details>
+
+      <!-- 事项列表：列名仅在桌面端显示 -->
+      <div class="items-head">
+        <span>事项名称</span>
+        <span>完成情况</span>
+        <span>耗时</span>
+        <span>备注</span>
+        <span></span>
+      </div>
+      <div id="itemsList" class="items-list"></div>
+
+      <!-- 添加事项 -->
+      <button id="addItemBtn" class="btn btn-ghost" type="button">＋ 添加事项</button>
+
+      <!-- 错误提示（默认隐藏） -->
+      <div id="errorBox" class="error-box" role="alert" aria-live="polite" hidden></div>
+
+      <!-- 生成按钮 -->
+      <button id="generateBtn" class="btn btn-primary" type="button">生成报告</button>
+    </section>
+
+    <!-- ===================== 下半部分：预览 / 编辑区 ===================== -->
+    <section class="panel panel-preview" aria-labelledby="previewTitle">
+      <div class="panel-head">
+        <span class="eyebrow">02 · 预览与导出</span>
+        <h2 id="previewTitle">报告预览</h2>
+        <p>点击下方文字即可直接修改，再导出为 PDF。</p>
+      </div>
+
+      <div class="paper-wrap">
+        <!-- contenteditable：生成的报告在此显示，用户可直接编辑 -->
+        <div
+          class="paper"
+        >
+          <div
+            id="reportContent"
+            class="report-content"
+            contenteditable="true"
+            role="textbox"
+            aria-multiline="true"
+            aria-label="可编辑的报告内容"
+            data-placeholder="生成报告后，这里会显示可编辑的报告内容。"
+          ></div>
+        </div>
+      </div>
+
+      <!-- 导出按钮 -->
+      <button id="exportBtn" class="btn btn-secondary" type="button">导出为 PDF</button>
+    </section>
+
+  </main>
+
+  <script>
+    /* =====================================================================
+       大模型接口配置
+       ---------------------------------------------------------------------
+       - 使用 OpenAI 兼容的 Chat Completions 接口格式（浏览器 fetch 直连）。
+       - 默认指向 DeepSeek 官方接口与 deepseek-v4-flash 模型；
+         可在页面的「高级设置」里修改接口地址与模型名称。
+       ===================================================================== */
+    const DEFAULT_ENDPOINT = "https://api.deepseek.com/chat/completions";
+    const DEFAULT_MODEL = "deepseek-v4-flash";
+
+    /* =====================================================================
+       DOM 元素引用
+       ===================================================================== */
+    const itemsList   = document.getElementById("itemsList");
+    const addItemBtn  = document.getElementById("addItemBtn");
+    const generateBtn = document.getElementById("generateBtn");
+    const exportBtn   = document.getElementById("exportBtn");
+    const apiKeyInput = document.getElementById("apiKey");
+    const rememberKey = document.getElementById("rememberKey");
+    const apiEndpointInput = document.getElementById("apiEndpoint");
+    const modelNameInput = document.getElementById("modelName");
+    const reportContent = document.getElementById("reportContent");
+    const errorBox    = document.getElementById("errorBox");
+
+    // 本地保存各项配置所用的键名（保存在浏览器 localStorage 中）
+    const API_KEY_STORAGE = "report_generator_api_key";
+    const ENDPOINT_STORAGE = "report_generator_endpoint";
+    const MODEL_STORAGE = "report_generator_model";
+
+    /* =====================================================================
+       工具函数
+       ===================================================================== */
+
+    /**
+     * 生成一个空白的工作事项行（含四个输入框 + 删除按钮）。
+     * @returns {HTMLElement} 行容器元素
+     */
+    function createItemRow() {
+      const row = document.createElement("div");
+      row.className = "item";
+
+      // 事项名称
+      const name = wrapField('<input type="text" class="item-name" placeholder="例如：完成项目周会纪要" aria-label="事项名称" />');
+      name.className = "field f-name";
+
+      // 完成情况
+      const status = wrapField('<input type="text" class="item-status" placeholder="例如：已完成" aria-label="完成情况" />');
+      status.className = "field f-status";
+
+      // 耗费时长
+      const duration = wrapField('<input type="text" class="item-duration" placeholder="例如：2 小时" aria-label="耗费时长" />');
+      duration.className = "field f-duration";
+
+      // 备注
+      const note = wrapField('<input type="text" class="item-note" placeholder="例如：待领导确认" aria-label="备注" />');
+      note.className = "field f-note";
+
+      // 删除按钮
+      const del = document.createElement("button");
+      del.type = "button";
+      del.className = "btn-del";
+      del.textContent = "删除";
+      del.setAttribute("aria-label", "删除这条事项");
+      del.addEventListener("click", () => row.remove());
+
+      row.appendChild(name);
+      row.appendChild(status);
+      row.appendChild(duration);
+      row.appendChild(note);
+      row.appendChild(del);
+      return row;
+    }
+
+    /**
+     * 把一段 HTML 字符串包进一个 div.field 容器。
+     * @param {string} html 输入框的 HTML 字符串
+     * @returns {HTMLElement} 包裹后的 field 容器
+     */
+    function wrapField(html) {
+      const div = document.createElement("div");
+      div.className = "field";
+      div.innerHTML = html.trim();
+      return div;
+    }
+
+    /** 添加一条空白事项。 */
+    function addItem() {
+      itemsList.appendChild(createItemRow());
+    }
+
+    /** 读取当前选中的报告类型（日报 / 周报）。 */
+    function getReportType() {
+      const checked = document.querySelector('input[name="reportType"]:checked');
+      return checked ? checked.value : "日报";
+    }
+
+    /** 读取当前选中的详细程度（丰富 / 简洁）。 */
+    function getDetailLevel() {
+      const checked = document.querySelector('input[name="detailLevel"]:checked');
+      return checked ? checked.value : "丰富";
+    }
+
+    /** 读取「高级设置」里的接口地址；为空时回退到默认的 DeepSeek 地址。 */
+    function getApiEndpoint() {
+      const v = apiEndpointInput.value.trim();
+      return v || DEFAULT_ENDPOINT;
+    }
+
+    /** 读取「高级设置」里的模型名称；为空时回退到默认模型。 */
+    function getModelName() {
+      const v = modelNameInput.value.trim();
+      return v || DEFAULT_MODEL;
+    }
+
+    /** 把 Date 格式化为 YYYY-MM-DD，用于文件名和文档日期。 */
+    function formatDate(d) {
+      const y = d.getFullYear();
+      const m = String(d.getMonth() + 1).padStart(2, "0");
+      const day = String(d.getDate()).padStart(2, "0");
+      return y + "-" + m + "-" + day;
+    }
+
+    /** 收集页面上所有非空事项，返回结构化数组。 */
+    function collectItems() {
+      const items = [];
+      itemsList.querySelectorAll(".item").forEach((row) => {
+        const name     = row.querySelector(".item-name").value.trim();
+        const status   = row.querySelector(".item-status").value.trim();
+        const duration = row.querySelector(".item-duration").value.trim();
+        const note     = row.querySelector(".item-note").value.trim();
+        // 四项全空则跳过该行
+        if (!name && !status && !duration && !note) return;
+        items.push({ name, status, duration, note });
+      });
+      return items;
+    }
+
+    /**
+     * 把事项数组整理成给大模型的结构化文本。
+     * @param {Array<{name:string,status:string,duration:string,note:string}>} items
+     * @returns {string} 结构化文本
+     */
+    function buildStructuredText(items) {
+      return items.map((it, i) => {
+        const parts = [];
+        if (it.name)     parts.push("事项名称：" + it.name);
+        if (it.status)   parts.push("完成情况：" + it.status);
+        if (it.duration) parts.push("耗费时长：" + it.duration);
+        if (it.note)     parts.push("备注：" + it.note);
+        return (i + 1) + ". " + parts.join("；");
+      }).join("\n");
+    }
+
+    /**
+     * 转义 HTML 特殊字符，防止大模型返回内容注入标签。
+     * @param {string} str 原始文本
+     * @returns {string} 转义后的文本
+     */
+    function escapeHtml(str) {
+      return str
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;")
+        .replace(/'/g, "&#39;");
+    }
+
+    /**
+     * 处理行内 Markdown：**粗体** 与 `行内代码`（先转义再替换）。
+     * @param {string} text 行内文本
+     * @returns {string} 转义并处理行内语法后的 HTML
+     */
+    function renderInline(text) {
+      let s = escapeHtml(text);
+      s = s.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
+      s = s.replace(/`([^`]+)`/g, "<code>$1</code>");
+      return s;
+    }
+
+    /**
+     * 极简 Markdown 渲染器：把大模型返回的文本转成可在报告中显示的 HTML。
+     * 支持：标题、无序列表、有序列表、分隔线、普通段落、粗体、行内代码。
+     * @param {string} md 大模型返回的 Markdown 文本
+     * @returns {string} 生成的 HTML 字符串
+     */
+    function renderMarkdown(md) {
+      const lines = (md || "").replace(/\r\n/g, "\n").split("\n");
+      const html = [];
+      let listType = null; // 当前列表类型：'ul' | 'ol' | null
+
+      // 结束当前列表并写回闭合标签
+      function closeList() {
+        if (listType === "ul") html.push("</ul>");
+        if (listType === "ol") html.push("</ol>");
+        listType = null;
+      }
+
+      for (let raw of lines) {
+        const line = raw.trim();
+        if (!line) { closeList(); continue; }
+
+        // 标题（# → h2，## → h3，### → h4）
+        const heading = line.match(/^(#{1,4})\s+(.*)$/);
+        if (heading) {
+          closeList();
+          const level = Math.min(heading[1].length + 1, 4); // 最高到 h4
+          html.push("<h" + level + ">" + renderInline(heading[2]) + "</h" + level + ">");
+          continue;
+        }
+
+        // 无序列表
+        const ulItem = line.match(/^[-*•]\s+(.*)$/);
+        if (ulItem) {
+          if (listType !== "ul") { closeList(); html.push("<ul>"); listType = "ul"; }
+          html.push("<li>" + renderInline(ulItem[1]) + "</li>");
+          continue;
+        }
+
+        // 有序列表（1. / 1、 / 1)）
+        const olItem = line.match(/^\d+[.、)]\s+(.*)$/);
+        if (olItem) {
+          if (listType !== "ol") { closeList(); html.push("<ol>"); listType = "ol"; }
+          html.push("<li>" + renderInline(olItem[1]) + "</li>");
+          continue;
+        }
+
+        // 分隔线
+        if (/^([-–—*_]{3,})$/.test(line)) {
+          closeList();
+          html.push("<hr>");
+          continue;
+        }
+
+        // 普通段落
+        closeList();
+        html.push("<p>" + renderInline(line) + "</p>");
+      }
+
+      closeList();
+      return html.join("");
+    }
+
+    /* =====================================================================
+       错误提示
+       ===================================================================== */
+
+    /** 在页面上显示错误信息。 */
+    function showError(msg) {
+      errorBox.textContent = msg;
+      errorBox.hidden = false;
+    }
+
+    /** 清除错误信息。 */
+    function clearError() {
+      errorBox.hidden = true;
+      errorBox.textContent = "";
+    }
+
+    /* =====================================================================
+       API 密钥持久化（可选）
+       ---------------------------------------------------------------------
+       用户勾选「记住密钥」后，密钥会保存在本机浏览器 localStorage 中，
+       刷新页面自动回填；取消勾选则删除。若 localStorage 不可用（如隐私模式），
+       会静默忽略，不影响本次生成。
+       ===================================================================== */
+
+    /** 页面加载时回填已保存的密钥，并同步「记住密钥」勾选状态。 */
+    function restoreApiKey() {
+      try {
+        const saved = localStorage.getItem(API_KEY_STORAGE);
+        if (saved) {
+          apiKeyInput.value = saved;
+          rememberKey.checked = true;
+        }
+      } catch (e) { /* localStorage 不可用时忽略 */ }
+    }
+
+    /**
+     * 根据「记住密钥」勾选状态保存或删除密钥。
+     * @param {string} apiKey 当前输入的密钥
+     */
+    function persistApiKey(apiKey) {
+      try {
+        if (rememberKey.checked) {
+          localStorage.setItem(API_KEY_STORAGE, apiKey);
+        } else {
+          localStorage.removeItem(API_KEY_STORAGE);
+        }
+      } catch (e) { /* localStorage 不可用时忽略，不影响本次生成 */ }
+    }
+
+    /** 页面加载时回填「高级设置」的接口地址与模型名称。 */
+    function restoreAdvancedSettings() {
+      try {
+        const ep = localStorage.getItem(ENDPOINT_STORAGE);
+        const md = localStorage.getItem(MODEL_STORAGE);
+        if (ep) apiEndpointInput.value = ep;
+        if (md) modelNameInput.value = md;
+      } catch (e) { /* localStorage 不可用时忽略 */ }
+    }
+
+    /** 保存「高级设置」的接口地址与模型名称（非敏感信息，始终保存）。 */
+    function persistAdvancedSettings() {
+      try {
+        localStorage.setItem(ENDPOINT_STORAGE, getApiEndpoint());
+        localStorage.setItem(MODEL_STORAGE, getModelName());
+      } catch (e) { /* localStorage 不可用时忽略 */ }
+    }
+
+    /* =====================================================================
+       调用大模型
+       ===================================================================== */
+
+    /**
+     * 通过浏览器 fetch 调用 Chat Completions 接口生成报告文本。
+     * @param {string} apiKey API 密钥（仅用于本次请求；是否持久化由「记住密钥」开关决定）
+     * @param {string} type   报告类型（日报 / 周报）
+     * @param {Array}  items  已结构化的工作事项
+     * @returns {Promise<string>} 大模型返回的正文文本
+     */
+    async function callModel(apiKey, type, items) {
+      // 系统角色：资深行政助理，擅长把零散要点扩充成专业、充实的报告
+      const systemPrompt =
+        "你是一名资深行政助理，擅长撰写简洁、专业、条理清晰的工作报告。" +
+        "你善于把零散、简短的工作要点，合理扩充成内容充实、表达专业的报告正文，并且只基于事实、不虚构、不夸大。";
+
+      // 用户提示词：根据「详细程度」开关，把工作内容扩充或精简后整理成正式日报/周报
+      const structured = buildStructuredText(items);
+      let styleInstruction;
+      if (getDetailLevel() === "丰富") {
+        // 丰富：对每项工作做合理扩充与润色
+        styleInstruction =
+          "请将以下工作内容扩充并整理成正式的中文" + type + "。要求：\n" +
+          "1. 对每一项工作进行合理的扩充与润色：补充该项工作的背景、具体做法，以及带来的价值或结果，让内容更饱满、更专业、更有说服力；\n" +
+          "2. 扩充必须严格基于用户提供的真实事项，不得虚构未发生的工作，不得夸大成果，不得编造具体数据；\n" +
+          "3. 报告结构包含：概括段（总述）、分类列表（按主题归类并逐项展开）、下一步计划；\n" +
+          "4. 语言正式、专业、详略得当，避免流水账和空话套话。";
+      } else {
+        // 简洁：精炼整理，不额外发挥
+        styleInstruction =
+          "请将以下工作内容整理成正式的中文" + type + "。要求：\n" +
+          "1. 以精炼、克制的语言直接整理，不额外扩充细节、不添加主观发挥；\n" +
+          "2. 报告结构包含：概括段（一两句话总述）、分类列表（每项用简短语言概括）、下一步计划；\n" +
+          "3. 语言正式、简洁、条理清晰。";
+      }
+      const userPrompt = styleInstruction + "\n\n工作内容如下：\n" + structured;
+
+      // 发起请求（接口地址与模型名称来自「高级设置」，可实时修改）
+      const response = await fetch(getApiEndpoint(), {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "Authorization": "Bearer " + apiKey
+        },
+        body: JSON.stringify({
+          model: getModelName(),
+          messages: [
+            { role: "system", content: systemPrompt },
+            { role: "user", content: userPrompt }
+          ],
+          temperature: 0.7
+        })
+      });
+
+      // 非 2xx 状态：尝试读取接口返回的错误详情并抛出
+      if (!response.ok) {
+        let detail = "";
+        try {
+          const err = await response.json();
+          detail = (err && err.error && err.error.message)
+            ? err.error.message
+            : JSON.stringify(err);
+        } catch (e) { /* 忽略 JSON 解析失败，仅保留状态码 */ }
+        throw new Error("HTTP " + response.status + (detail ? "：" + detail : ""));
+      }
+
+      const data = await response.json();
+      const text = data && data.choices && data.choices[0]
+        && data.choices[0].message && data.choices[0].message.content;
+      if (!text || !text.trim()) {
+        throw new Error("接口未返回内容");
+      }
+      return text.trim();
+    }
+
+    /**
+     * 把生成的正文渲染进可编辑区域：文档头（标题 + 日期 + 印章）+ 正文。
+     * @param {string} type   报告类型
+     * @param {string} mdText 大模型返回的 Markdown 文本
+     */
+    function renderReport(type, mdText) {
+      const bodyHtml = renderMarkdown(mdText);
+      const dateStr = formatDate(new Date());
+      // 印章竖排两字：日/周 + 报
+      const sealChar = type === "日报" ? "日" : "周";
+      const sealHtml = "<span>" + sealChar + "</span><span>报</span>";
+
+      reportContent.innerHTML =
+        '<div class="doc-head" contenteditable="false">' +
+          '<div class="doc-head-text">' +
+            '<h1 class="doc-title">工作' + type + '</h1>' +
+            '<div class="doc-date">' + dateStr + '</div>' +
+          '</div>' +
+          '<div class="doc-seal" contenteditable="false" aria-hidden="true">' + sealHtml + '</div>' +
+        '</div>' +
+        '<div class="doc-rule" contenteditable="false"></div>' +
+        '<div class="doc-body">' + bodyHtml + '</div>';
+    }
+
+    /* =====================================================================
+       生成报告（按钮事件）
+       ===================================================================== */
+
+    /** 切换「生成中」状态：禁用按钮并更新文案。 */
+    function setLoading(loading) {
+      generateBtn.disabled = loading;
+      generateBtn.textContent = loading ? "生成中…" : "生成报告";
+    }
+
+    /**
+     * 生成报告主流程：校验输入 → 调用大模型 → 渲染到可编辑区。
+     */
+    async function generateReport() {
+      // 1. 校验 API 密钥
+      const apiKey = apiKeyInput.value.trim();
+      if (!apiKey) {
+        showError("请先填写 API 密钥。");
+        apiKeyInput.focus();
+        return;
+      }
+
+      // 1.5 按「记住密钥」勾选状态保存/删除密钥（刷新后自动回填）
+      persistApiKey(apiKey);
+      // 同时保存接口地址与模型名称
+      persistAdvancedSettings();
+
+      // 2. 校验工作事项
+      const items = collectItems();
+      if (items.length === 0) {
+        showError("请至少填写一条工作事项。");
+        return;
+      }
+
+      // 3. 调用大模型
+      const type = getReportType();
+      setLoading(true);
+      clearError();
+      try {
+        const text = await callModel(apiKey, type, items);
+        renderReport(type, text);
+      } catch (err) {
+        // 网络错误 / 接口报错统一提示
+        const detail = (err && err.message) ? "（" + err.message + "）" : "";
+        showError("调用失败：请检查 API 密钥和网络。" + detail);
+      } finally {
+        setLoading(false);
+      }
+    }
+
+    /* =====================================================================
+       导出 PDF
+       ---------------------------------------------------------------------
+       关键点：不使用 html2canvas。它在 file:// 协议下会创建 iframe 克隆整份
+       文档，触发「file: URLs are treated as unique security origins」报错。
+       这里改用 SVG <foreignObject> 把报告渲染成画布（无 iframe），
+       再由 jsPDF 分页组装成 PDF，兼容双击打开的本地页面。
+       ===================================================================== */
+
+    /**
+     * 获取 jsPDF 构造函数（兼容 UMD 的 window.jspdf.jsPDF 与全局 window.jsPDF）。
+     * @returns {Function|undefined}
+     */
+    function getJsPDF() {
+      return (window.jspdf && window.jspdf.jsPDF) || window.jsPDF;
+    }
+
+    /**
+     * 把 DOM 元素渲染成画布（Canvas）。
+     * 原理：把元素序列化成 SVG <foreignObject>，再用 Blob URL 加载为图片后绘制到画布。
+     * 报告内容是纯文字 + 系统字体、无外部图片，因此画布不会被跨源污染（taint）。
+     * @param {HTMLElement} element 要渲染的元素
+     * @returns {Promise<HTMLCanvasElement>}
+     */
+    function renderElementToCanvas(element) {
+      return new Promise((resolve, reject) => {
+        try {
+          // 尺寸：宽度取元素盒宽，高度取「内容高」与「盒高」的较大值
+          const width = element.offsetWidth || element.scrollWidth;
+          const height = Math.max(element.scrollHeight, element.offsetHeight);
+
+          // 清晰度倍率：默认 2 倍；内容过长时自动降低，避免超过浏览器画布尺寸上限
+          const MAX_CANVAS = 16384;
+          let scale = 2;
+          if (height * scale > MAX_CANVAS) {
+            scale = Math.max(1, Math.floor(MAX_CANVAS / height));
+          }
+
+          // 收集本页所有内联 <style>（都在本文件内，可安全读取文本）。
+          // 其中 :root 的自定义变量在 SVG 文档里会挂到 <svg> 根元素并向下继承，var() 可正常解析。
+          let cssText = "";
+          document.querySelectorAll("style").forEach((s) => { cssText += s.textContent + "\n"; });
+
+          // 组装 SVG：外层 svg + foreignObject + XHTML 包裹层
+          const svg =
+            '<svg xmlns="http://www.w3.org/2000/svg" width="' + width + '" height="' + height + '">' +
+              '<foreignObject width="100%" height="100%">' +
+                '<div xmlns="http://www.w3.org/1999/xhtml">' +
+                  '<style>' + cssText + '</style>' +
+                  element.outerHTML +
+                '</div>' +
+              '</foreignObject>' +
+            '</svg>';
+
+          // 用 Blob URL 加载 SVG（同源，不触发 file:// 跨源问题）
+          const blob = new Blob([svg], { type: "image/svg+xml;charset=utf-8" });
+          const url = URL.createObjectURL(blob);
+
+          const img = new Image();
+          img.onload = () => {
+            try {
+              const canvas = document.createElement("canvas");
+              canvas.width = Math.floor(width * scale);
+              canvas.height = Math.floor(height * scale);
+              const ctx = canvas.getContext("2d");
+              ctx.fillStyle = "#ffffff";
+              ctx.fillRect(0, 0, canvas.width, canvas.height);
+              ctx.scale(scale, scale);
+              ctx.drawImage(img, 0, 0, width, height);
+              URL.revokeObjectURL(url);
+              resolve(canvas);
+            } catch (e) {
+              URL.revokeObjectURL(url);
+              reject(e);
+            }
+          };
+          img.onerror = (e) => { URL.revokeObjectURL(url); reject(e); };
+          img.src = url;
+        } catch (e) {
+          reject(e);
+        }
+      });
+    }
+
+    /**
+     * 在画布上从 startY 向上寻找一行「接近纯白」的位置，作为分页的干净断点，
+     * 尽量避免从一行文字中间切断。
+     * @param {HTMLCanvasElement} canvas 画布
+     * @param {number} startY 起始 y（画布像素坐标）
+     * @param {number} maxUp  最多向上扫描多少像素
+     * @returns {number} 找到的干净断点 y；未找到则返回 startY
+     */
+    function findBlankRow(canvas, startY, maxUp) {
+      const ctx = canvas.getContext("2d");
+      const w = canvas.width;
+      for (let dy = 0; dy < maxUp; dy++) {
+        const y = startY - dy;
+        if (y <= 0) return startY;
+        const data = ctx.getImageData(0, y, w, 1).data;
+        let blank = true;
+        for (let i = 0; i < data.length; i += 4) {
+          if (data[i] < 248 || data[i + 1] < 248 || data[i + 2] < 248) {
+            blank = false;
+            break;
+          }
+        }
+        if (blank) return y;
+      }
+      return startY;
+    }
+
+    /**
+     * 用 jsPDF 把一整张长画布按 A4 分页组装并触发下载。
+     * @param {HTMLCanvasElement} canvas  整张报告画布
+     * @param {string} filename 下载文件名（含 .pdf 扩展名）
+     */
+    function assembleAndDownloadPDF(canvas, filename) {
+      const jsPDF = getJsPDF();
+      const pdf = new jsPDF({ orientation: "portrait", unit: "mm", format: "a4" });
+
+      const pageW = 210;   // A4 宽（mm）
+      const pageH = 297;   // A4 高（mm）
+      const pxPerMm = canvas.width / pageW;            // 画布每 mm 对应像素数
+      const pageHeightPx = Math.round(pageH * pxPerMm); // 画布中一页的高度（像素）
+
+      const totalHeight = canvas.height;
+      let y = 0;
+      let pageIndex = 0;
+
+      while (y < totalHeight) {
+        let end = y + pageHeightPx;
+        if (end < totalHeight) {
+          // 在分页线附近寻找空白行，避免切断文字
+          end = findBlankRow(canvas, end, Math.round(pxPerMm * 8));
+        }
+        const sliceH = Math.min(end, totalHeight) - y;
+        if (sliceH <= 0) break;
+
+        // 切出本页画布（PNG 无损，保证文字清晰）
+        const pageCanvas = document.createElement("canvas");
+        pageCanvas.width = canvas.width;
+        pageCanvas.height = sliceH;
+        const pctx = pageCanvas.getContext("2d");
+        pctx.drawImage(canvas, 0, y, canvas.width, sliceH, 0, 0, canvas.width, sliceH);
+        const imgData = pageCanvas.toDataURL("image/png");
+
+        if (pageIndex > 0) pdf.addPage();
+        // 按实际切片高度等比放入页面
+        pdf.addImage(imgData, "PNG", 0, 0, pageW, pageH * (sliceH / pageHeightPx));
+
+        y = end;
+        pageIndex++;
+      }
+
+      pdf.save(filename);
+    }
+
+    /**
+     * 回退方案：调用浏览器「打印 → 另存为 PDF」。
+     * 通过临时修改 document.title，让浏览器把建议文件名设为「类型_日期」。
+     * @param {string} filename 建议文件名（不含扩展名）
+     */
+    function exportViaPrint(filename) {
+      const oldTitle = document.title;
+      document.title = filename;
+      document.body.classList.add("printing");
+
+      const cleanup = () => {
+        document.body.classList.remove("printing");
+        document.title = oldTitle;
+        window.removeEventListener("afterprint", cleanup);
+      };
+      window.addEventListener("afterprint", cleanup);
+      // 兜底：个别浏览器不触发 afterprint，用延时恢复
+      setTimeout(cleanup, 2000);
+
+      window.print();
+    }
+
+    /**
+     * 把编辑后的报告内容导出为 PDF，文件名自动包含日期（如 日报_2025-04-01.pdf）。
+     * 首选 jsPDF 直接下载；jsPDF 未加载或渲染失败时，回退到浏览器打印另存。
+     */
+    function exportPDF() {
+      // 1. 校验内容是否为空
+      if (!reportContent.innerText.trim()) {
+        showError("暂无内容：请先「生成报告」。");
+        return;
+      }
+
+      // 2. 组装文件名：类型_日期
+      const type = getReportType();
+      const filename = type + "_" + formatDate(new Date());
+
+      // 3. 校验 jsPDF 是否加载成功（离线时可能失败）→ 失败则直接走打印回退
+      if (typeof getJsPDF() !== "function") {
+        showError("PDF 组件加载失败，已改用浏览器打印导出。");
+        exportViaPrint(filename);
+        return;
+      }
+
+      // 4. 克隆一份干净内容（去掉 contenteditable，避免导出光标/焦点）
+      const clone = document.createElement("div");
+      // 同时带上 paper 与 report-content 两个类，保证导出样式与预览一致（纸张留白 + 文档排版）
+      clone.className = "paper report-content";
+      clone.innerHTML = reportContent.innerHTML;
+      clone.querySelectorAll("[contenteditable]").forEach((el) => {
+        el.removeAttribute("contenteditable");
+      });
+
+      // 5. 放入离屏容器，固定 A4 近似宽度（794px ≈ 210mm @96dpi），用于测量尺寸
+      const holder = document.createElement("div");
+      holder.className = "pdf-holder";
+      holder.appendChild(clone);
+      document.body.appendChild(holder);
+      clone.style.boxSizing = "border-box";
+      clone.style.width = "794px";
+      clone.style.boxShadow = "none";   // 导出时去掉阴影与细边框，更干净
+
+      exportBtn.disabled = true;
+      const originalText = exportBtn.textContent;
+      exportBtn.textContent = "导出中…";
+
+      // 6. 渲染 → 分页 → 下载；失败则回退打印
+      renderElementToCanvas(clone)
+        .then((canvas) => {
+          assembleAndDownloadPDF(canvas, filename + ".pdf");
+        })
+        .catch((err) => {
+          const detail = (err && err.message) ? "（" + err.message + "）" : "";
+          showError("直接导出失败，已改用浏览器打印导出。" + detail);
+          exportViaPrint(filename);
+        })
+        .finally(() => {
+          document.body.removeChild(holder);
+          exportBtn.disabled = false;
+          exportBtn.textContent = originalText;
+        });
+    }
+
+    /* =====================================================================
+       事件绑定与初始化
+       ===================================================================== */
+
+    // 添加事项
+    addItemBtn.addEventListener("click", addItem);
+
+    // 生成报告
+    generateBtn.addEventListener("click", generateReport);
+
+    // 导出 PDF
+    exportBtn.addEventListener("click", exportPDF);
+
+    // 「记住密钥」勾选状态变化：取消勾选立即删除已保存的密钥；勾选时若已输入则保存
+    rememberKey.addEventListener("change", () => {
+      const key = apiKeyInput.value.trim();
+      if (rememberKey.checked) {
+        if (key) { try { localStorage.setItem(API_KEY_STORAGE, key); } catch (e) {} }
+      } else {
+        try { localStorage.removeItem(API_KEY_STORAGE); } catch (e) {}
+      }
+    });
+
+    // 初始化：回填已保存的密钥与高级设置、默认渲染一条空白事项
+    restoreApiKey();
+    restoreAdvancedSettings();
+    addItem();
+  </script>
+</body>
+</html>
